@@ -17,7 +17,8 @@ const S = {
   manualStation: store.get('station', null),
   station: null,
   product: store.get('product', 'N0B'), // N0B rain, N0G wind
-  loopMin: store.get('loop', 60),
+  rangeMin: store.get('range', 1440),
+  cur: null,                           // scan currently drawn
   opacity: store.get('opacity2', 0.45),
   frames: [],                          // [{key, time, data?, runs?}]
   idx: 0,
@@ -204,7 +205,7 @@ const RadarLayer = L.Layer.extend({
     const ctx = this._c.getContext('2d'), m = this._map;
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.clearRect(0, 0, this._c.width, this._c.height);
-    const fr = S.frames[S.idx];
+    const fr = S.cur;
     if (!fr || !fr.prep) return;
     const f = fr.data, prep = fr.prep, size = m.getSize();
     const z = m.getZoom(), W = 256 * Math.pow(2, z);
@@ -275,43 +276,52 @@ function chooseStation() {
 }
 
 // ---------- data loading ----------
+// Every scan in the chosen range is listed; a scan is downloaded only when you scrub to it.
 const pad2 = (n) => String(n).padStart(2, '0');
 const dayKey = (d) => `${d.getUTCFullYear()}_${pad2(d.getUTCMonth() + 1)}_${pad2(d.getUTCDate())}`;
+const MAX_CACHED = 24;
 async function listKeys(id, product, since) {
-  const days = new Set([dayKey(new Date()), dayKey(new Date(since))]);
-  const keys = [];
-  for (const day of days) {
+  const days = [];
+  for (let t = Date.UTC(new Date(since).getUTCFullYear(), new Date(since).getUTCMonth(), new Date(since).getUTCDate()); t <= Date.now(); t += 86400000) days.push(dayKey(new Date(t)));
+  const lists = await Promise.all(days.map(async (day) => {
     const r = await fetch(`${BUCKET}?list-type=2&prefix=${id}_${product}_${day}`, { cache: 'no-store' });
     if (!r.ok) throw new Error('list ' + r.status);
-    const xml = await r.text();
-    for (const m of xml.matchAll(/<Key>([^<]+)<\/Key>/g)) keys.push(m[1]);
-  }
-  return keys.map((key) => {
+    return [...(await r.text()).matchAll(/<Key>([^<]+)<\/Key>/g)].map((m) => m[1]);
+  }));
+  return lists.flat().map((key) => {
     const p = key.split('_').slice(2).map(Number); // YYYY MM DD hh mm ss
     return { key, time: Date.UTC(p[0], p[1] - 1, p[2], p[3], p[4], p[5]) };
   }).filter((k) => k.time >= since).sort((a, b) => a.time - b.time);
 }
-function thin(list, max) {
-  if (list.length <= max) return list;
-  const out = [];
-  for (let i = 0; i < max; i++) out.push(list[Math.round(i * (list.length - 1) / (max - 1))]);
-  return out;
+function fetchFrame(fr, product) {
+  if (fr.data) return Promise.resolve(fr);
+  if (!fr.loading) {
+    fr.loading = fetch(BUCKET + fr.key)
+      .then((r) => { if (!r.ok) throw new Error('scan ' + r.status); return r.arrayBuffer(); })
+      .then((ab) => { fr.data = parseLevel3(new Uint8Array(ab)); fr.prep = prepare(fr.data, product); return fr; })
+      .finally(() => { fr.loading = null; evict(); });
+  }
+  return fr.loading;
 }
-async function fetchFrame(fr, product) {
-  if (fr.data) return;
-  const r = await fetch(BUCKET + fr.key);
-  if (!r.ok) throw new Error('scan ' + r.status);
-  fr.data = parseLevel3(new Uint8Array(await r.arrayBuffer()));
-  fr.prep = prepare(fr.data, product);
+// keep memory in check on phones: drop decoded scans far from where you're looking
+function evict() {
+  const loaded = S.frames.map((f, i) => [f, i]).filter(([f]) => f.data);
+  if (loaded.length <= MAX_CACHED) return;
+  const last = S.frames.length - 1;
+  loaded.sort((a, b) => Math.abs(b[1] - S.idx) - Math.abs(a[1] - S.idx));
+  for (const [f, i] of loaded.slice(0, loaded.length - MAX_CACHED)) {
+    if (f === S.cur || i === last) continue;
+    f.data = null; f.prep = null;
+  }
 }
 
 async function loadFrames(fresh) {
   const token = ++S.loadToken;
   const st = S.station, product = S.product;
-  if (fresh) { S.frames = []; S.idx = 0; radar.draw(); renderTicks(); setLoading('Finding latest scans…'); }
+  if (fresh) { S.frames = []; S.idx = 0; S.cur = null; radar.draw(); renderAxis(); setLoading('Finding scans…'); }
   let list;
   try {
-    list = thin(await listKeys(st[0], product, Date.now() - S.loopMin * 60000 - 5 * 60000), S.loopMin > 60 ? 30 : 22);
+    list = await listKeys(st[0], product, Date.now() - S.rangeMin * 60000);
   } catch (e) {
     if (token === S.loadToken) setLoading('Can’t reach NOAA radar data. Retrying…');
     setTimeout(() => token === S.loadToken && loadFrames(fresh), 20000);
@@ -319,60 +329,110 @@ async function loadFrames(fresh) {
   }
   if (token !== S.loadToken) return;
   if (!list.length) { setLoading(`No recent scans from ${st[0]}. The radar may be down; pick another station.`); return; }
-  const have = new Map(S.frames.map((f) => [f.key, f]));
-  const keepKey = !S.live && S.frames[S.idx] ? S.frames[S.idx].key : null;
-  S.frames = list.map((k) => have.get(k.key) || k);
-  const kept = keepKey ? S.frames.findIndex((f) => f.key === keepKey) : -1;
-  S.idx = kept >= 0 ? kept : S.frames.length - 1;
-  if (kept < 0) setLive(true);
-  renderTicks();
-  // newest first so the current picture appears right away
-  let done = S.frames.filter((f) => f.data).length;
-  for (let i = S.frames.length - 1; i >= 0; i--) {
-    const fr = S.frames[i];
-    if (fr.data) continue;
-    try { await fetchFrame(fr, product); } catch (e) { fr.failed = true; }
-    if (token !== S.loadToken) return;
-    done++;
-    setLoading(done < S.frames.length ? `Loading scans ${done}/${S.frames.length}` : '');
-    if (i === S.frames.length - 1) { show(S.idx); updateReadout(); }
-    renderTicks();
-  }
-  const cur = S.frames[S.idx] && S.frames[S.idx].key;
-  S.frames = S.frames.filter((f) => f.data);
-  S.idx = S.live ? S.frames.length - 1 : Math.max(0, S.frames.findIndex((f) => f.key === cur));
   setLoading('');
-  renderTicks();
-  show(S.idx);
+  mergeList(list);
+  // warm the last few scans so scrubbing near "now" is instant
+  for (let i = S.frames.length - 1; i >= Math.max(0, S.frames.length - 6); i--) {
+    try { await fetchFrame(S.frames[i], product); } catch (e) { /* skip */ }
+    if (token !== S.loadToken) return;
+  }
   updateReadout();
 }
-
-// ---------- playback & UI ----------
-function setLoading(t) { $('loading').textContent = t; $('loading').hidden = !t; }
-function renderTicks() {
-  $('ticks').innerHTML = S.frames.map((f, i) => `<i class="${i === S.idx ? 'on' : f.data ? 'ok' : ''}"></i>`).join('');
-  $('slider').max = Math.max(0, S.frames.length - 1);
-  $('slider').value = S.idx;
+// pick up scans that arrived since the last check
+async function refresh() {
+  if (!S.station || !S.frames.length) return;
+  const token = S.loadToken, st = S.station, product = S.product;
+  let list;
+  try { list = await listKeys(st[0], product, S.frames[S.frames.length - 1].time - 60000); } catch (e) { return; }
+  if (token !== S.loadToken) return;
+  const since = Date.now() - S.rangeMin * 60000;
+  const known = new Set(S.frames.map((f) => f.key));
+  const added = list.filter((k) => !known.has(k.key));
+  if (!added.length) { showLabels(); return; }
+  mergeList(S.frames.concat(added).filter((f) => f.time >= since));
 }
+function mergeList(list) {
+  const have = new Map(S.frames.map((f) => [f.key, f]));
+  const keepKey = !S.live && S.frames[S.idx] ? S.frames[S.idx].key : null;
+  S.frames = list.map((k) => have.get(k.key) || { key: k.key, time: k.time });
+  const kept = keepKey ? S.frames.findIndex((f) => f.key === keepKey) : -1;
+  if (kept < 0 && !S.live) setLive(true);
+  renderAxis();
+  show(kept >= 0 ? kept : S.frames.length - 1);
+}
+
+// ---------- timeline & UI ----------
+function setLoading(t) { $('loading').textContent = t; $('loading').hidden = !t; }
+const sameDay = (a, b) => a.toDateString() === b.toDateString();
+function fmtWhen(t) {
+  const d = new Date(t), now = new Date(), y = new Date(now - 86400000);
+  const hm = fmtTime(t);
+  if (sameDay(d, now)) return hm;
+  if (sameDay(d, y)) return `Yesterday ${hm}`;
+  return `${d.toLocaleDateString([], { weekday: 'short' })} ${hm}`;
+}
+function fmtAgo(t) {
+  const m = Math.max(0, Math.round((Date.now() - t) / 60000));
+  if (m <= 1) return 'just now';
+  if (m < 60) return `${m} min ago`;
+  const h = Math.floor(m / 60), r = m % 60;
+  return h < 24 ? `${h} h${r ? ` ${r} min` : ''} ago` : `${Math.floor(h / 24)} d ${h % 24} h ago`;
+}
+const t0 = () => S.frames[0].time;
+const sliderVal = (i) => Math.round((S.frames[i].time - t0()) / 60000);
+function nearestIdx(t) {
+  let lo = 0, hi = S.frames.length - 1;
+  while (hi - lo > 1) { const mid = (lo + hi) >> 1; if (S.frames[mid].time <= t) lo = mid; else hi = mid; }
+  return Math.abs(S.frames[hi].time - t) < Math.abs(S.frames[lo].time - t) ? hi : lo;
+}
+function renderAxis() {
+  const n = S.frames.length;
+  if (!n) { $('slider').max = 0; $('axis').innerHTML = ''; return; }
+  $('slider').max = sliderVal(n - 1);
+  $('slider').value = sliderVal(Math.min(S.idx, n - 1));
+  const multiDay = S.frames[n - 1].time - S.frames[0].time > 30 * 3600000;
+  const span = S.frames[n - 1].time - t0();
+  const marks = [0, 0.25, 0.5, 0.75, 1].map((p) => t0() + p * span);
+  $('axis').innerHTML = marks.map((t) => {
+    const d = new Date(t);
+    const lab = multiDay ? `${d.toLocaleDateString([], { weekday: 'short' })} ${d.toLocaleTimeString([], { hour: 'numeric' })}` : d.toLocaleTimeString([], { hour: 'numeric' });
+    return `<span>${lab}</span>`;
+  }).join('');
+}
+// labels follow the slider instantly; the picture follows once that scan is downloaded
+function showLabels() {
+  const fr = S.frames[S.idx];
+  if (!fr) return;
+  const latest = S.idx === S.frames.length - 1;
+  $('time').textContent = fmtWhen(fr.time);
+  $('rel').textContent = (fr.data ? '' : 'loading scan · ') + (latest ? `latest · ${fmtAgo(fr.time)}` : fmtAgo(fr.time));
+  $('rel').classList.toggle('stale', latest && Date.now() - fr.time > 20 * 60000);
+  $('rhead').parentElement.classList.toggle('waiting', fr !== S.cur);
+  const rt = $('rtime');
+  rt.classList.toggle('past', !S.live);
+  rt.textContent = S.live ? `Live · ${fmtWhen(fr.time)}` : `Viewing ${fmtWhen(fr.time)} · ${fmtAgo(fr.time)}`;
+}
+let fetchTimer = null;
 function show(i) {
   const n = S.frames.length;
-  if (!S.frames.some((f) => f.data)) return;
-  i = Math.max(0, Math.min(n - 1, i));
-  // if that scan is still downloading, use the closest one that's ready
-  for (let d = 0; d < n; d++) {
-    if (S.frames[i + d] && S.frames[i + d].data) { i += d; break; }
-    if (S.frames[i - d] && S.frames[i - d].data) { i -= d; break; }
-  }
-  S.idx = i;
+  if (!n) return;
+  S.idx = Math.max(0, Math.min(n - 1, i));
+  $('slider').value = sliderVal(S.idx);
+  showLabels();
   const fr = S.frames[S.idx];
+  if (fr.data) { display(fr); return; }
+  clearTimeout(fetchTimer);
+  const product = S.product;
+  fetchTimer = setTimeout(() => {
+    fetchFrame(fr, product).then(() => { if (S.frames[S.idx] === fr && S.product === product) display(fr); })
+      .catch(() => { if (S.frames[S.idx] === fr) $('rel').textContent = 'couldn’t load this scan'; });
+  }, 90);
+}
+function display(fr) {
+  S.cur = fr;
   radar.draw();
-  $('time').textContent = fmtTime(fr.data.time);
-  const mins = Math.round((Date.now() - fr.data.time) / 60000);
-  const latest = S.idx === S.frames.length - 1;
-  $('rel').textContent = latest ? (mins <= 1 ? 'latest scan · just now' : `latest scan · ${mins} min ago`) : `${mins} min ago`;
-  $('rel').classList.toggle('stale', latest && mins > 20);
-  [...$('ticks').children].forEach((el, k) => { el.className = k === S.idx ? 'on' : S.frames[k].data ? 'ok' : ''; });
-  $('slider').value = S.idx;
+  showLabels();
+  updateReadout();
   updateTapPopup();
 }
 function setLive(on) {
@@ -382,39 +442,45 @@ function setLive(on) {
   $('live').setAttribute('aria-pressed', String(on));
 }
 
-// The answer to "what's happening at my spot", always from the newest scan
+// The answer to "what's happening at my spot" for the scan on screen
 function updateReadout() {
-  const frs = S.frames.filter((f) => f.data);
   const head = $('rhead'), sub = $('rsub');
-  if (!frs.length) return;
-  const now = frs[frs.length - 1], f = now.data;
+  const cur = S.cur;
+  if (!cur || !cur.data) return;
+  const f = cur.data;
   if (!S.me) { head.textContent = 'Tap ◎ to see rain at your spot'; sub.textContent = `Radar ${S.station[0]} · ${S.station[1]}`; return; }
   const dist = distKm([f.lat, f.lon], [S.me.lat, S.me.lon]);
+  const verb = S.live ? '' : 'was ';
   if (S.product === 'N0G') {
-    const sm = sample(f, now.prep, S.me.lat, S.me.lon);
-    if (sm.out || sm.v === null) { head.textContent = 'No wind echo over you'; }
-    else { head.textContent = `${mph(sm.v)} mph ${sm.v < 0 ? 'toward' : 'away from'} the radar`; }
-    sub.textContent = `Radial wind about ${kmMi(dist)} from ${S.station[0]}, beam ~${beamHeightFt(dist).toLocaleString()} ft above the radar · ${fmtTime(f.time)}`;
+    const sm = sample(f, cur.prep, S.me.lat, S.me.lon);
+    if (sm.out || sm.v === null) head.textContent = 'No wind echo over you';
+    else head.textContent = `${mph(sm.v)} mph ${sm.v < 0 ? 'toward' : 'away from'} the radar`;
+    sub.textContent = `Radial wind about ${kmMi(dist)} from ${S.station[0]}, beam ~${beamHeightFt(dist).toLocaleString()} ft above the radar`;
     return;
   }
-  const sm = sample(f, now.prep, S.me.lat, S.me.lon);
+  const sm = sample(f, cur.prep, S.me.lat, S.me.lon);
   const here = sm.out ? null : sm.v;
   const near = nearestRain(f, S.me.lat, S.me.lon, 20);
   if (here !== null && here >= 15) {
-    head.textContent = `${describeRain(here)} over you`;
-    sub.textContent = `${Math.round(here)} dBZ · ${fmtRate(rainRate(here))} · scan ${fmtTime(f.time)}`;
+    head.textContent = `${describeRain(here)} ${S.live ? '' : 'was '}over you`.replace('  ', ' ');
+    sub.textContent = `${Math.round(here)} dBZ · ${fmtRate(rainRate(here))}`;
   } else if (near && near.d < 300) {
     let trend = '';
-    const old = frs.find((x) => x.data.time >= f.time - 32 * 60000 && x.data.time <= f.time - 15 * 60000);
-    if (old) {
+    const ci = S.frames.indexOf(cur);
+    let oi = -1;
+    for (let k = ci - 1; k >= 0; k--) { const dt = f.time - S.frames[k].time; if (dt >= 15 * 60000) { if (dt <= 40 * 60000) oi = k; break; } }
+    const old = oi >= 0 ? S.frames[oi] : null;
+    if (old && old.data) {
       const o = nearestRain(old.data, S.me.lat, S.me.lon, 20);
       if (o) { const dd = near.d - o.d; trend = dd < -3 ? ', moving closer' : dd > 3 ? ', moving away' : ', holding steady'; }
+    } else if (old) {
+      fetchFrame(old, S.product).then(() => { if (S.cur === cur) updateReadout(); }).catch(() => {});
     }
-    head.textContent = near.d < 2 ? 'Rain right at the edge of your spot' : `Dry here · rain ${kmMi(near.d)} ${compass(near.bearing)}${trend}`;
-    sub.textContent = `Nearest echo of 20+ dBZ · scan ${fmtTime(f.time)}`;
+    head.textContent = near.d < 2 ? `Rain ${verb}right at the edge of your spot` : `Dry ${S.live ? 'here' : 'then'} · rain ${kmMi(near.d)} ${compass(near.bearing)}${trend}`;
+    sub.textContent = 'Nearest echo of 20+ dBZ';
   } else {
-    head.textContent = 'No rain anywhere near you';
-    sub.textContent = `Radar ${S.station[0]} sees no rain within ${kmMi(460)} · scan ${fmtTime(f.time)}`;
+    head.textContent = S.live ? 'No rain anywhere near you' : 'No rain anywhere near you then';
+    sub.textContent = `Radar ${S.station[0]} saw no rain within ${kmMi(460)}`;
   }
 }
 // 0.5° beam height above the radar with 4/3 earth refraction
@@ -428,7 +494,7 @@ let tapPopup = null, tapAt = null;
 map.on('click', (e) => { tapAt = e.latlng; updateTapPopup(true); });
 function updateTapPopup(open) {
   if (!tapAt) return;
-  const fr = S.frames[S.idx];
+  const fr = S.cur;
   if (!fr || !fr.prep) return;
   const sm = sample(fr.data, fr.prep, tapAt.lat, tapAt.lng);
   let txt;
@@ -479,14 +545,19 @@ $('station').addEventListener('change', (e) => {
   chooseStation();
   if (S.station) map.setView([S.station[3], S.station[4]], Math.min(map.getZoom(), 8));
 });
-$('live').addEventListener('click', () => { setLive(true); show(S.frames.length - 1); });
-$('slider').addEventListener('input', (e) => { const v = +e.target.value; setLive(v >= S.frames.length - 1); show(v); });
+$('live').addEventListener('click', () => { setLive(true); show(S.frames.length - 1); refresh(); });
+$('slider').addEventListener('input', (e) => {
+  if (!S.frames.length) return;
+  const i = nearestIdx(t0() + +e.target.value * 60000);
+  setLive(i === S.frames.length - 1);
+  show(i);
+});
 $('locate').addEventListener('click', () => locate(true));
-document.querySelectorAll('#loop button').forEach((b) => {
-  b.classList.toggle('on', +b.dataset.min === S.loopMin);
+document.querySelectorAll('#range button').forEach((b) => {
+  b.classList.toggle('on', +b.dataset.min === S.rangeMin);
   b.addEventListener('click', () => {
-    S.loopMin = +b.dataset.min; store.set('loop', S.loopMin);
-    document.querySelectorAll('#loop button').forEach((x) => x.classList.toggle('on', x === b));
+    S.rangeMin = +b.dataset.min; store.set('range', S.rangeMin);
+    document.querySelectorAll('#range button').forEach((x) => x.classList.toggle('on', x === b));
     loadFrames(false);
   });
 });
@@ -498,7 +569,7 @@ document.addEventListener('keydown', (e) => {
   if (e.key === 'ArrowRight') { show(S.idx + 1); setLive(S.idx === S.frames.length - 1); }
   if (e.key === 'ArrowLeft') { setLive(false); show(S.idx - 1); }
 });
-document.addEventListener('visibilitychange', () => { if (!document.hidden && S.station) loadFrames(false); });
+document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
 
 // ---------- boot ----------
 setBase(store.get('base', 'streets'));
@@ -508,4 +579,4 @@ fillStationPicker();
 drawMe();
 chooseStation();
 locate(!S.me);
-setInterval(() => S.station && loadFrames(false), 90000); // new scans every ~2–6 min
+setInterval(refresh, 60000); // new scans every ~2–6 min
