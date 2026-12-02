@@ -1,0 +1,124 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Raincell Radar</title>
+<meta name="theme-color" content="#0a0f14">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Raincell">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icon-180.png">
+<link rel="icon" href="icon-192.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Figtree:wght@500;600;800&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="app.css">
+<style>
+/* VOICE  a tool: dense, calm, quick to read at a glance
+   IDEA   a storm chaser's radar scope: single-site scan, full resolution
+   PICTURE the live radar sweep over a dark map, your spot pulsing in it
+   COLOUR near-black ground, NWS reflectivity colours, sky-blue controls
+   TYPE   Figtree throughout
+   LAYOUT map fills the screen; readout floats top, timeline floats bottom */
+:root{--bg:#0a0f14;--panel:rgba(12,18,25,.9);--line:rgba(255,255,255,.09);--ink:#eef4f8;--dim:#9aabb8;--acc:#4cb4ff;--me:#ff4d6d}
+*{box-sizing:border-box;min-width:0;-webkit-tap-highlight-color:transparent}
+html,body{height:100%;margin:0;background:var(--bg);color:var(--ink);font:15px/1.35 Figtree,system-ui,-apple-system,sans-serif;overflow:hidden}
+#map{position:absolute;inset:0;background:var(--bg)}
+.radar-canvas{position:absolute;left:0;top:0;pointer-events:none}
+.panel{background:var(--panel);-webkit-backdrop-filter:blur(10px);backdrop-filter:blur(10px);border:1px solid var(--line);border-radius:16px}
+.top{position:absolute;z-index:1000;top:calc(env(safe-area-inset-top,0px) + 10px);left:max(10px,env(safe-area-inset-left,0px));right:max(10px,env(safe-area-inset-right,0px));display:flex;flex-direction:column;gap:8px;pointer-events:none;max-width:560px}
+.top>*{pointer-events:auto}
+.bar{display:flex;gap:8px;align-items:center}
+select{flex:1;font:600 16px Figtree,system-ui,sans-serif;color:var(--ink);background:var(--panel);border:1px solid var(--line);border-radius:12px;height:44px;padding:0 34px 0 12px;-webkit-appearance:none;appearance:none;background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='8'%3E%3Cpath d='M1 1l5 5 5-5' stroke='%239aabb8' stroke-width='2' fill='none'/%3E%3C/svg%3E");background-repeat:no-repeat;background-position:right 12px center;text-overflow:ellipsis}
+.seg{display:flex;background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:3px;gap:2px;flex:none}
+.seg button{font:600 14px Figtree,system-ui,sans-serif;color:var(--dim);background:none;border:0;border-radius:9px;height:36px;padding:0 12px;cursor:pointer}
+.seg button.on{background:var(--acc);color:#03111d}
+.seg.small button{height:30px;padding:0 9px;font-size:13px}
+button:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
+.readout{padding:12px 14px}
+#rhead{font-weight:800;font-size:clamp(18px,4.6vw,22px);letter-spacing:-.01em;line-height:1.15}
+#rsub{color:var(--dim);font-size:13px;margin-top:3px}
+#loading{font-size:13px;color:var(--acc);margin-top:4px}
+#locate{position:absolute;z-index:1000;right:max(12px,env(safe-area-inset-right,0px));bottom:calc(env(safe-area-inset-bottom,0px) + 196px);width:48px;height:48px;border-radius:50%;border:1px solid var(--line);background:var(--panel);color:var(--ink);display:grid;place-items:center;cursor:pointer}
+#locate svg{width:22px;height:22px;fill:none;stroke:currentColor;stroke-width:2}
+#locate.busy svg{animation:spin 1s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
+.bottom{position:absolute;z-index:1000;left:max(10px,env(safe-area-inset-left,0px));right:max(10px,env(safe-area-inset-right,0px));bottom:calc(env(safe-area-inset-bottom,0px) + 10px);padding:12px 14px;display:flex;flex-direction:column;gap:10px;max-width:760px;margin:0 auto}
+.ctrl{display:flex;gap:12px;align-items:center}
+#play{width:48px;height:48px;border-radius:50%;border:0;background:var(--acc);color:#03111d;display:grid;place-items:center;cursor:pointer;flex:none}
+#play svg{width:22px;height:22px;fill:currentColor}
+.when{flex:none;min-width:6.4em}
+#time{font-size:22px;font-weight:800;white-space:nowrap;font-variant-numeric:tabular-nums;line-height:1.1}
+#rel{color:var(--dim);font-size:12px;white-space:nowrap}
+#rel.stale{color:#ffb020}
+.track{flex:1;display:flex;flex-direction:column;gap:6px}
+#slider{width:100%;accent-color:var(--acc);height:24px;margin:0}
+.ticks{display:flex;gap:2px;height:5px}
+.ticks i{flex:1;background:#243241;border-radius:2px}
+.ticks i.ok{background:#3d5368}
+.ticks i.on{background:var(--acc)}
+.row{display:flex;gap:10px;flex-wrap:wrap;align-items:center;justify-content:space-between}
+.legend{flex:1 1 220px;font-size:12px;color:var(--dim)}
+.legend .bar{display:block;height:8px;border-radius:4px;margin-bottom:4px}
+#legend-rain .bar{background:linear-gradient(90deg,#04c8e7 0%,#1f3cf4 14%,#02e802 22%,#008a00 36%,#f5ee02 42%,#fd8a00 58%,#fd0000 66%,#c80000 76%,#f800fd 86%,#9854c6 94%,#fff 100%)}
+#legend-wind .bar{background:linear-gradient(90deg,#e4ffe4,#00f000 15%,#106a10 38%,#333 50%,#7c1414 62%,#ff3a3a 85%,#ffe0e0)}
+.legend .lab{display:flex;justify-content:space-between}
+.opts{display:flex;gap:6px;flex-wrap:wrap}
+.me{width:18px;height:18px;border-radius:50%;background:var(--me);border:3px solid #fff;box-shadow:0 0 0 0 rgba(255,77,109,.7);animation:pulse 2s infinite}
+@keyframes pulse{70%{box-shadow:0 0 0 16px rgba(255,77,109,0)}100%{box-shadow:0 0 0 0 rgba(255,77,109,0)}}
+.stn{font:800 11px Figtree,system-ui,sans-serif;color:#0a0f14;background:#cfdbe4;border-radius:5px;text-align:center;line-height:18px}
+.leaflet-popup.tap .leaflet-popup-content-wrapper,.leaflet-popup.tap .leaflet-popup-tip{background:#121b24;color:var(--ink);border:1px solid var(--line)}
+.leaflet-popup.tap .leaflet-popup-content{margin:10px 14px;font:14px/1.4 Figtree,system-ui,sans-serif}
+.leaflet-popup.tap a.leaflet-popup-close-button{color:var(--dim)}
+.muted{color:var(--dim);font-size:12px}
+.leaflet-container{font-family:Figtree,system-ui,sans-serif;background:var(--bg)}
+.leaflet-control-attribution{font-size:10px;background:rgba(0,0,0,.55)!important;color:#9aabb8!important}
+.leaflet-control-attribution a{color:#cfe3f2!important}
+.leaflet-bottom.leaflet-right{bottom:calc(env(safe-area-inset-bottom,0px) + 178px)}
+@media(max-width:600px){.top{right:max(10px,env(safe-area-inset-right,0px))}.seg button{padding:0 10px}#time{font-size:19px}.when{min-width:5.6em}}
+@media(prefers-reduced-motion:reduce){.me,#locate.busy svg{animation:none}}
+</style>
+</head>
+<body>
+<div id="map"></div>
+
+<div class="top">
+  <div class="bar">
+    <select id="station" aria-label="Radar station"></select>
+    <div class="seg" id="product" role="group" aria-label="Product">
+      <button data-p="N0B" class="on">Rain</button><button data-p="N0G">Wind</button>
+    </div>
+  </div>
+  <div class="panel readout" aria-live="polite">
+    <div id="rhead">Loading radar…</div>
+    <div id="rsub">Full-resolution scans from the nearest NWS radar</div>
+    <div id="loading" hidden></div>
+  </div>
+</div>
+
+<button id="locate" aria-label="Find my location"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="7"/><circle cx="12" cy="12" r="2.5" fill="currentColor"/><path d="M12 1v4M12 19v4M1 12h4M19 12h4"/></svg></button>
+
+<div class="panel bottom">
+  <div class="ctrl">
+    <button id="play" aria-label="Pause"></button>
+    <div class="when"><div id="time">--:--</div><div id="rel">loading</div></div>
+    <div class="track">
+      <input type="range" id="slider" min="0" max="0" value="0" aria-label="Scan time">
+      <div class="ticks" id="ticks"></div>
+    </div>
+  </div>
+  <div class="row">
+    <div class="legend" id="legend-rain"><span class="bar"></span><div class="lab"><span>Light</span><span>Moderate</span><span>Heavy</span><span>Hail</span></div></div>
+    <div class="legend" id="legend-wind" hidden><span class="bar"></span><div class="lab"><span>Toward radar</span><span>Away from radar</span></div></div>
+    <div class="opts">
+      <div class="seg small" id="loop" role="group" aria-label="Loop length"><button data-min="30">30m</button><button data-min="60">1h</button><button data-min="120">2h</button></div>
+      <div class="seg small" id="speed" role="group" aria-label="Speed"><button data-ms="650">Slow</button><button data-ms="350">Med</button><button data-ms="160">Fast</button></div>
+    </div>
+  </div>
+</div>
+
+<script src="app.js"></script>
+</body>
+</html>
