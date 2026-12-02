@@ -19,6 +19,7 @@ const S = {
   product: store.get('product', 'N0B'), // N0B rain, N0G wind
   loopMin: store.get('loop', 60),
   delay: store.get('speed', 350),
+  opacity: store.get('opacity2', 0.45),
   frames: [],                          // [{key, time, data?, runs?}]
   idx: 0,
   playing: true,
@@ -152,14 +153,35 @@ const kmMi = (km) => `${Math.round(km * 0.621371)} mi`;
 // ---------- map ----------
 const map = L.map('map', { zoomControl: false, attributionControl: true, preferCanvas: true })
   .setView(S.me ? [S.me.lat, S.me.lon] : LA, 9);
-L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_nolabels/{z}/{x}/{y}{r}.png', {
-  subdomains: 'abcd', maxZoom: 19,
-  attribution: '&copy; OpenStreetMap &copy; CARTO · Radar: NOAA NWS NEXRAD',
-}).addTo(map);
+// Base maps (no API key needed). "streets" = OpenStreetMap, dimmed to a dark style with CSS.
 map.createPane('labels');
 map.getPane('labels').style.zIndex = 450;
 map.getPane('labels').style.pointerEvents = 'none';
-L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_only_labels/{z}/{x}/{y}{r}.png', { subdomains: 'abcd', pane: 'labels', maxZoom: 19 }).addTo(map);
+const ESRI = 'https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/';
+const BASEMAPS = {
+  streets: [L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+    maxZoom: 19, className: 'osm-dark',
+    attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> · Radar: NOAA NWS NEXRAD',
+  })],
+  dark: [
+    L.tileLayer(ESRI + 'World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}', { maxZoom: 16, maxNativeZoom: 16, attribution: 'Map &copy; Esri · Radar: NOAA NWS NEXRAD' }),
+    L.tileLayer(ESRI + 'World_Dark_Gray_Reference/MapServer/tile/{z}/{y}/{x}', { maxZoom: 16, maxNativeZoom: 16, pane: 'labels' }),
+  ],
+};
+let baseName = null;
+function setBase(name) {
+  if (!BASEMAPS[name]) name = 'streets';
+  if (baseName) BASEMAPS[baseName].forEach((l) => map.removeLayer(l));
+  baseName = name;
+  BASEMAPS[name].forEach((l) => l.addTo(map));
+  store.set('base', name);
+  document.querySelectorAll('#base button').forEach((b) => b.classList.toggle('on', b.dataset.b === name));
+}
+// if a map server starts failing, fall back to the other one
+let tileErrors = 0;
+Object.entries(BASEMAPS).forEach(([name, ls]) => ls[0].on('tileerror', () => {
+  if (++tileErrors > 8 && baseName === name) { tileErrors = 0; setBase(name === 'streets' ? 'dark' : 'streets'); }
+}));
 
 const PAD = 0.35;
 const RadarLayer = L.Layer.extend({
@@ -191,7 +213,7 @@ const RadarLayer = L.Layer.extend({
     const ox = -origin.x + pane.x + size.x * PAD, oy = -origin.y + pane.y + size.y * PAD;
     const lat0 = f.lat, lon0 = f.lon;
     ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
-    ctx.globalAlpha = 0.85;
+    ctx.globalAlpha = S.opacity;
     const P = (x, y) => {
       const lat = lat0 + y / KM_PER_DEG, lon = lon0 + x / (KM_PER_DEG * Math.cos(lat * rad));
       return [(lon + 180) / 360 * W + ox, (0.5 - Math.log(Math.tan(Math.PI / 4 + lat * rad / 2)) / (2 * Math.PI)) * W + oy];
@@ -463,12 +485,12 @@ $('station').addEventListener('change', (e) => {
 $('play').addEventListener('click', () => setPlaying(!S.playing));
 $('slider').addEventListener('input', (e) => { setPlaying(false); show(+e.target.value); });
 $('locate').addEventListener('click', () => locate(true));
-document.querySelectorAll('#speed button').forEach((b) => {
-  b.classList.toggle('on', +b.dataset.ms === S.delay);
-  b.addEventListener('click', () => {
-    S.delay = +b.dataset.ms; store.set('speed', S.delay);
-    document.querySelectorAll('#speed button').forEach((x) => x.classList.toggle('on', x === b));
-  });
+const SPEEDS = [[650, '½×'], [350, '1×'], [160, '2×']];
+const speedLabel = () => { $('speed').textContent = (SPEEDS.find((x) => x[0] === S.delay) || SPEEDS[1])[1]; };
+speedLabel();
+$('speed').addEventListener('click', () => {
+  const i = SPEEDS.findIndex((x) => x[0] === S.delay);
+  S.delay = SPEEDS[(i + 1) % SPEEDS.length][0]; store.set('speed', S.delay); speedLabel();
 });
 document.querySelectorAll('#loop button').forEach((b) => {
   b.classList.toggle('on', +b.dataset.min === S.loopMin);
@@ -478,6 +500,9 @@ document.querySelectorAll('#loop button').forEach((b) => {
     loadFrames(false);
   });
 });
+document.querySelectorAll('#base button').forEach((b) => b.addEventListener('click', () => setBase(b.dataset.b)));
+$('opacity').value = Math.round(S.opacity * 100);
+$('opacity').addEventListener('input', (e) => { S.opacity = +e.target.value / 100; store.set('opacity2', S.opacity); radar.draw(); });
 document.addEventListener('keydown', (e) => {
   if (e.target.tagName === 'SELECT') return;
   if (e.key === ' ') { e.preventDefault(); setPlaying(!S.playing); }
@@ -487,7 +512,8 @@ document.addEventListener('keydown', (e) => {
 document.addEventListener('visibilitychange', () => { if (!document.hidden && S.station) loadFrames(false); });
 
 // ---------- boot ----------
-setPlaying(true);
+setBase(store.get('base', 'streets'));
+setPlaying(false); // open paused on the latest scan; tap play to animate
 setProduct(S.product);
 fillStationPicker();
 drawMe();
