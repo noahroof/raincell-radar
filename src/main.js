@@ -18,11 +18,10 @@ const S = {
   station: null,
   product: store.get('product', 'N0B'), // N0B rain, N0G wind
   loopMin: store.get('loop', 60),
-  delay: store.get('speed', 350),
   opacity: store.get('opacity2', 0.45),
   frames: [],                          // [{key, time, data?, runs?}]
   idx: 0,
-  playing: true,
+  live: true,                          // follow the newest scan
   loadToken: 0,
 };
 
@@ -321,9 +320,11 @@ async function loadFrames(fresh) {
   if (token !== S.loadToken) return;
   if (!list.length) { setLoading(`No recent scans from ${st[0]}. The radar may be down; pick another station.`); return; }
   const have = new Map(S.frames.map((f) => [f.key, f]));
-  const wasLatest = S.idx >= S.frames.length - 1;
+  const keepKey = !S.live && S.frames[S.idx] ? S.frames[S.idx].key : null;
   S.frames = list.map((k) => have.get(k.key) || k);
-  if (wasLatest || fresh) S.idx = S.frames.length - 1;
+  const kept = keepKey ? S.frames.findIndex((f) => f.key === keepKey) : -1;
+  S.idx = kept >= 0 ? kept : S.frames.length - 1;
+  if (kept < 0) setLive(true);
   renderTicks();
   // newest first so the current picture appears right away
   let done = S.frames.filter((f) => f.data).length;
@@ -337,13 +338,13 @@ async function loadFrames(fresh) {
     if (i === S.frames.length - 1) { show(S.idx); updateReadout(); }
     renderTicks();
   }
+  const cur = S.frames[S.idx] && S.frames[S.idx].key;
   S.frames = S.frames.filter((f) => f.data);
-  if (S.idx >= S.frames.length) S.idx = S.frames.length - 1;
+  S.idx = S.live ? S.frames.length - 1 : Math.max(0, S.frames.findIndex((f) => f.key === cur));
   setLoading('');
   renderTicks();
   show(S.idx);
   updateReadout();
-  loop();
 }
 
 // ---------- playback & UI ----------
@@ -354,11 +355,15 @@ function renderTicks() {
   $('slider').value = S.idx;
 }
 function show(i) {
-  const ready = S.frames.filter((f) => f.data);
-  if (!ready.length) return;
-  S.idx = ((i % S.frames.length) + S.frames.length) % S.frames.length;
-  let guard = 0;
-  while (!S.frames[S.idx].data && guard++ < S.frames.length) S.idx = (S.idx + 1) % S.frames.length;
+  const n = S.frames.length;
+  if (!S.frames.some((f) => f.data)) return;
+  i = Math.max(0, Math.min(n - 1, i));
+  // if that scan is still downloading, use the closest one that's ready
+  for (let d = 0; d < n; d++) {
+    if (S.frames[i + d] && S.frames[i + d].data) { i += d; break; }
+    if (S.frames[i - d] && S.frames[i - d].data) { i -= d; break; }
+  }
+  S.idx = i;
   const fr = S.frames[S.idx];
   radar.draw();
   $('time').textContent = fmtTime(fr.data.time);
@@ -370,19 +375,11 @@ function show(i) {
   $('slider').value = S.idx;
   updateTapPopup();
 }
-let timer = null;
-function loop() {
-  clearTimeout(timer);
-  if (!S.playing || S.frames.filter((f) => f.data).length < 2) return;
-  const hold = S.idx === S.frames.length - 1 ? 1600 : S.delay;
-  timer = setTimeout(() => { show(S.idx + 1); loop(); }, hold);
-}
-function setPlaying(p) {
-  S.playing = p;
-  $('play').innerHTML = p ? '<svg viewBox="0 0 24 24"><rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="5" width="4" height="14" rx="1"/></svg>'
-    : '<svg viewBox="0 0 24 24"><path d="M7 5v14l12-7z"/></svg>';
-  $('play').setAttribute('aria-label', p ? 'Pause' : 'Play');
-  loop();
+function setLive(on) {
+  S.live = on;
+  $('live').classList.toggle('on', on);
+  $('live').textContent = on ? 'Live' : 'Go live';
+  $('live').setAttribute('aria-pressed', String(on));
 }
 
 // The answer to "what's happening at my spot", always from the newest scan
@@ -482,16 +479,9 @@ $('station').addEventListener('change', (e) => {
   chooseStation();
   if (S.station) map.setView([S.station[3], S.station[4]], Math.min(map.getZoom(), 8));
 });
-$('play').addEventListener('click', () => setPlaying(!S.playing));
-$('slider').addEventListener('input', (e) => { setPlaying(false); show(+e.target.value); });
+$('live').addEventListener('click', () => { setLive(true); show(S.frames.length - 1); });
+$('slider').addEventListener('input', (e) => { const v = +e.target.value; setLive(v >= S.frames.length - 1); show(v); });
 $('locate').addEventListener('click', () => locate(true));
-const SPEEDS = [[650, '½×'], [350, '1×'], [160, '2×']];
-const speedLabel = () => { $('speed').textContent = (SPEEDS.find((x) => x[0] === S.delay) || SPEEDS[1])[1]; };
-speedLabel();
-$('speed').addEventListener('click', () => {
-  const i = SPEEDS.findIndex((x) => x[0] === S.delay);
-  S.delay = SPEEDS[(i + 1) % SPEEDS.length][0]; store.set('speed', S.delay); speedLabel();
-});
 document.querySelectorAll('#loop button').forEach((b) => {
   b.classList.toggle('on', +b.dataset.min === S.loopMin);
   b.addEventListener('click', () => {
@@ -505,15 +495,14 @@ $('opacity').value = Math.round(S.opacity * 100);
 $('opacity').addEventListener('input', (e) => { S.opacity = +e.target.value / 100; store.set('opacity2', S.opacity); radar.draw(); });
 document.addEventListener('keydown', (e) => {
   if (e.target.tagName === 'SELECT') return;
-  if (e.key === ' ') { e.preventDefault(); setPlaying(!S.playing); }
-  if (e.key === 'ArrowRight') { setPlaying(false); show(S.idx + 1); }
-  if (e.key === 'ArrowLeft') { setPlaying(false); show(S.idx - 1); }
+  if (e.key === 'ArrowRight') { show(S.idx + 1); setLive(S.idx === S.frames.length - 1); }
+  if (e.key === 'ArrowLeft') { setLive(false); show(S.idx - 1); }
 });
 document.addEventListener('visibilitychange', () => { if (!document.hidden && S.station) loadFrames(false); });
 
 // ---------- boot ----------
 setBase(store.get('base', 'streets'));
-setPlaying(false); // open paused on the latest scan; tap play to animate
+setLive(true);
 setProduct(S.product);
 fillStationPicker();
 drawMe();

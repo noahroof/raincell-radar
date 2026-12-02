@@ -47,8 +47,6 @@ button:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid 
 @keyframes spin{to{transform:rotate(360deg)}}
 .bottom{gap:8px!important;position:absolute;z-index:1000;left:max(10px,env(safe-area-inset-left,0px));right:max(10px,env(safe-area-inset-right,0px));bottom:calc(env(safe-area-inset-bottom,0px) + 10px);padding:12px 14px;display:flex;flex-direction:column;gap:10px;max-width:760px;margin:0 auto}
 .ctrl{display:flex;gap:12px;align-items:center}
-#play{width:48px;height:48px;border-radius:50%;border:0;background:var(--acc);color:#03111d;display:grid;place-items:center;cursor:pointer;flex:none}
-#play svg{width:22px;height:22px;fill:currentColor}
 .when{flex:none;min-width:6.4em}
 #time{font-size:22px;font-weight:800;white-space:nowrap;font-variant-numeric:tabular-nums;line-height:1.1}
 #rel{color:var(--dim);font-size:12px;white-space:nowrap}
@@ -75,6 +73,10 @@ button:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid 
 .osm-dark{filter:invert(1) hue-rotate(180deg) brightness(.95) contrast(.9) saturate(.5)}
 .opac{display:flex;align-items:center;gap:10px;font-size:12px;color:var(--dim);width:100%}
 .opac input{flex:1;accent-color:var(--acc);height:22px;margin:0}
+#live{flex:none;order:3;font:700 14px Figtree,system-ui,sans-serif;height:40px;padding:0 14px;border-radius:20px;border:1px solid var(--line);background:#1d2a37;color:var(--ink);cursor:pointer;display:flex;align-items:center;gap:7px;white-space:nowrap}
+#live::before{content:"";width:8px;height:8px;border-radius:50%;background:#6f8596}
+#live.on{background:rgba(255,77,109,.16);border-color:rgba(255,77,109,.5)}
+#live.on::before{background:var(--me);box-shadow:0 0 0 3px rgba(255,77,109,.25)}
 .chip{font:600 13px Figtree,system-ui,sans-serif;color:var(--ink);background:var(--panel);border:1px solid var(--line);border-radius:12px;height:40px;min-width:48px;padding:0 10px;cursor:pointer}
 .muted{color:var(--dim);font-size:12px}
 .leaflet-container{font-family:Figtree,system-ui,sans-serif;background:var(--bg)}
@@ -107,8 +109,8 @@ button:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid 
 
 <div class="panel bottom">
   <div class="ctrl">
-    <button id="play" aria-label="Pause"></button>
     <div class="when"><div id="time">--:--</div><div id="rel">loading</div></div>
+    <button id="live" class="on" aria-pressed="true">Live</button>
     <div class="track">
       <input type="range" id="slider" min="0" max="0" value="0" aria-label="Scan time">
       <div class="ticks" id="ticks"></div>
@@ -121,9 +123,8 @@ button:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid 
     <div class="legend" id="legend-rain"><span class="bar"></span><div class="lab"><span>Light</span><span>Moderate</span><span>Heavy</span><span>Hail</span></div></div>
     <div class="legend" id="legend-wind" hidden><span class="bar"></span><div class="lab"><span>Toward radar</span><span>Away from radar</span></div></div>
     <div class="opts">
-      <div class="seg small" id="loop" role="group" aria-label="Loop length"><button data-min="30">30m</button><button data-min="60">1h</button><button data-min="120">2h</button></div>
+      <div class="seg small" id="loop" role="group" aria-label="How far back"><button data-min="30">30m</button><button data-min="60">1h</button><button data-min="120">2h</button></div>
       <div class="seg small" id="base" role="group" aria-label="Map style"><button data-b="streets">Streets</button><button data-b="dark">Dark</button></div>
-      <button id="speed" class="chip" aria-label="Loop speed">1×</button>
     </div>
   </div>
 </div>
